@@ -1,0 +1,11 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+dataset/
+backup/
+test_images/
+*.zip
+*.rar
+*.7z
