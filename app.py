@@ -3,8 +3,9 @@ import cv2
 import numpy as np
 import joblib
 import threading
+import os
+import pandas as pd
 
-from skimage.feature import local_binary_pattern
 from streamlit_webrtc import (
     webrtc_streamer,
     VideoProcessorBase,
@@ -39,18 +40,25 @@ st.markdown("""
     margin-bottom: 25px;
 }
 .hero h1 {
-    color: white;
+    color: white !important;
     font-size: 34px;
 }
 .hero p {
-    color: #e0ecff;
+    color: #e0ecff !important;
 }
 .card {
-    background: white;
+    background: white !important;
     border: 1px solid #e1e8f0;
     padding: 22px;
     border-radius: 14px;
     margin-bottom: 18px;
+    color: #172b4d !important;
+}
+.card h3 {
+    color: #17365d !important;
+}
+.card p {
+    color: #475569 !important;
 }
 div.stButton > button {
     background: #1d5fa7;
@@ -59,73 +67,37 @@ div.stButton > button {
     border: none;
     font-weight: bold;
 }
-/* Make all normal text visible */
-.stApp,
-.stMarkdown,
-.stMarkdown p,
-.stMarkdown h1,
-.stMarkdown h2,
-.stMarkdown h3,
-.stMarkdown h4,
-label,
-.stCaption {
+.stApp, .stMarkdown, .stMarkdown p,
+.stMarkdown h1, .stMarkdown h2,
+.stMarkdown h3, .stMarkdown h4,
+label, .stCaption {
     color: #172b4d !important;
 }
-
-/* Home page headings */
 h1, h2, h3 {
     color: #17365d !important;
     font-weight: 700 !important;
 }
-
-/* Cards */
-.card {
-    background: #ffffff !important;
-    color: #172b4d !important;
-}
-
-.card h3 {
-    color: #17365d !important;
-}
-
-.card p {
-    color: #475569 !important;
-}
-
-/* Sidebar */
 section[data-testid="stSidebar"] {
     background-color: #eaf1fb !important;
 }
-
 section[data-testid="stSidebar"] * {
     color: #17365d !important;
 }
-
-/* Upload labels */
 [data-testid="stFileUploader"] {
     color: #17365d !important;
 }
-/* Fix dashboard metric visibility */
-
 [data-testid="stMetricValue"] {
     color: #17365d !important;
     font-weight: 800 !important;
 }
-
 [data-testid="stMetricLabel"] {
     color: #334155 !important;
     font-weight: 600 !important;
 }
-
 [data-testid="stMetricDelta"] {
     color: #2563eb !important;
 }
-
-.stMarkdown p,
-.stMarkdown li,
-.stMarkdown h1,
-.stMarkdown h2,
-.stMarkdown h3 {
+.stMarkdown li {
     color: #172b4d !important;
 }
 </style>
@@ -135,33 +107,116 @@ section[data-testid="stSidebar"] * {
 
 @st.cache_resource
 def load_model():
-    return joblib.load("models/lbp_svm_model.pkl")
+    model_path = "models/lbp_svm_model.pkl"
 
-model = load_model()
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(
+            f"Model file not found: {model_path}"
+        )
+
+    return joblib.load(model_path)
+
+
+try:
+    model = load_model()
+except Exception as e:
+    st.error(f"Unable to load model: {e}")
+    st.stop()
 
 # ---------------- PREDICTION STORAGE ----------------
 
 if "prediction_history" not in st.session_state:
     st.session_state.prediction_history = []
+
 # ---------------- LBP SETTINGS ----------------
 
 RADIUS = 1
 POINTS = 8
 BINS = POINTS + 2
 
+# ---------------- NUMPY LBP FUNCTION ----------------
+
+def calculate_lbp(gray):
+    """
+    Calculate uniform LBP without importing scikit-image.
+    Returns values from 0 to 9 for an 8-point uniform LBP.
+    """
+
+    gray = gray.astype(np.float32)
+
+    height, width = gray.shape
+
+    y, x = np.indices((height, width), dtype=np.float32)
+
+    lbp_bits = []
+
+    # Sample 8 circular neighbours using OpenCV interpolation
+    for point in range(POINTS):
+
+        angle = 2.0 * np.pi * point / POINTS
+
+        map_x = (x - RADIUS * np.sin(angle)).astype(np.float32)
+        map_y = (y + RADIUS * np.cos(angle)).astype(np.float32)
+
+        neighbour = cv2.remap(
+            gray,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT
+        )
+
+        bit = (neighbour >= gray).astype(np.uint8)
+
+        lbp_bits.append(bit)
+
+    # Count transitions in the circular binary pattern
+    transitions = np.zeros(
+        (height, width),
+        dtype=np.uint8
+    )
+
+    ones = np.zeros(
+        (height, width),
+        dtype=np.uint8
+    )
+
+    for i in range(POINTS):
+        current_bit = lbp_bits[i]
+        next_bit = lbp_bits[(i + 1) % POINTS]
+
+        transitions += (current_bit != next_bit)
+        ones += current_bit
+
+    # Uniform patterns: number of ones (0 to 8)
+    # Non-uniform patterns: 9
+    lbp = np.where(
+        transitions <= 2,
+        ones,
+        POINTS + 1
+    )
+
+    return lbp.astype(np.uint8)
+
+
 # ---------------- FEATURE EXTRACTION ----------------
 
 def extract_features(image):
 
-    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    gray = cv2.resize(gray, (128, 128))
+    if image is None:
+        raise ValueError("Invalid image.")
 
-    lbp = local_binary_pattern(
-        gray,
-        POINTS,
-        RADIUS,
-        method="uniform"
+    gray = cv2.cvtColor(
+        image,
+        cv2.COLOR_RGB2GRAY
     )
+
+    gray = cv2.resize(
+        gray,
+        (128, 128)
+    )
+
+    lbp = calculate_lbp(gray)
 
     histogram, _ = np.histogram(
         lbp.ravel(),
@@ -170,9 +225,11 @@ def extract_features(image):
     )
 
     histogram = histogram.astype("float32")
+
     histogram /= histogram.sum() + 1e-7
 
     return histogram.reshape(1, -1)
+
 
 # ---------------- CAMERA PROCESSOR ----------------
 
@@ -186,35 +243,61 @@ class FaceSpoofProcessor(VideoProcessorBase):
 
         image = frame.to_ndarray(format="bgr24")
 
-        # Convert camera image to RGB for existing feature function
-        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        try:
+            rgb_image = cv2.cvtColor(
+                image,
+                cv2.COLOR_BGR2RGB
+            )
 
-        features = extract_features(rgb_image)
-        prediction = model.predict(features)[0]
+            features = extract_features(rgb_image)
 
-        if prediction == 0:
-            result = "REAL FACE"
-            color = (0, 180, 0)
-        else:
-            result = "SPOOF FACE"
-            color = (0, 0, 255)
+            prediction = model.predict(features)[0]
 
-        with self.lock:
-            self.result = result
+            if prediction == 0:
+                result = "REAL FACE"
+                color = (0, 180, 0)
+            else:
+                result = "SPOOF FACE"
+                color = (0, 0, 255)
 
-        cv2.putText(
+            with self.lock:
+                self.result = result
+
+            cv2.putText(
+                image,
+                result,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                color,
+                2
+            )
+
+        except Exception as e:
+            with self.lock:
+                self.result = "Prediction error"
+
+            cv2.putText(
+                image,
+                "Prediction error",
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 0, 255),
+                2
+            )
+
+        return frame.from_ndarray(
             image,
-            result,
-            (20, 40),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1,
-            color,
-            2
+            format="bgr24"
         )
 
-        return frame.from_ndarray(image, format="bgr24")
 
 # ---------------- SIDEBAR ----------------
+
+def go_to_page(selected_page):
+    st.session_state["navigation"] = selected_page
+
 
 st.sidebar.title("🛡️ FaceGuard")
 st.sidebar.caption("Face Spoofing Detection System")
@@ -229,14 +312,14 @@ page = st.sidebar.radio(
         "🔬 LBP Visualization",
         "🛠️ Admin Dashboard",
         "ℹ️ About Project"
-    ]
+    ],
+    key="navigation"
 )
 
 st.sidebar.divider()
-st.sidebar.write("**Feature Extraction:** LBP")
-st.sidebar.write("**Classifier:** SVM")
-st.sidebar.write("**Framework:** Streamlit")
-
+st.sidebar.write("Feature Extraction: LBP")
+st.sidebar.write("Classifier: SVM")
+st.sidebar.write("Framework: Streamlit")
 # ---------------- HEADER ----------------
 
 st.markdown("""
@@ -245,6 +328,7 @@ st.markdown("""
     <p>Experimental Image Texture Classification</p>
 </div>
 """, unsafe_allow_html=True)
+
 
 # ---------------- HOME PAGE ----------------
 
@@ -261,18 +345,23 @@ if page == "🏠 Home":
     col1, col2 = st.columns(2)
 
     with col1:
+
         st.markdown("""
         <div class="card">
             <h3>📤 Image Upload</h3>
-            <p>Upload an image and get an experimental prediction.</p>
+            <p>Upload an image to detect face spoofing.</p>
         </div>
         """, unsafe_allow_html=True)
 
-        if st.button("Open Image Upload"):
-            st.session_state["navigation"] = "📤 Image Upload"
-            st.rerun()
+        st.button(
+            "📤 Image Upload",
+            key="home_upload_btn",
+            on_click=go_to_page,
+            args=("📤 Image Upload",)
+        )
 
     with col2:
+
         st.markdown("""
         <div class="card">
             <h3>📷 Live Camera</h3>
@@ -280,9 +369,12 @@ if page == "🏠 Home":
         </div>
         """, unsafe_allow_html=True)
 
-        if st.button("Open Live Camera"):
-            st.session_state["navigation"] = "📷 Live Camera"
-            st.rerun()
+        st.button(
+            "📷 Open Live Camera",
+            key="home_camera_btn",
+            on_click=go_to_page,
+            args=("📷 Live Camera",)
+        )
 
 # ---------------- IMAGE UPLOAD PAGE ----------------
 
@@ -302,9 +394,13 @@ elif page == "📤 Image Upload":
             dtype=np.uint8
         )
 
-        image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        image = cv2.imdecode(
+            file_bytes,
+            cv2.IMREAD_COLOR
+        )
 
         if image is None:
+
             st.error("Unable to read this image.")
 
         else:
@@ -322,29 +418,34 @@ elif page == "📤 Image Upload":
 
             if st.button("🔍 Detect Face Spoofing"):
 
-                features = extract_features(image)
-                prediction = model.predict(features)[0]
+                try:
+                    features = extract_features(image)
+                    prediction = model.predict(features)[0]
 
-                st.subheader("Detection Result")
+                    st.subheader("Detection Result")
 
-                if prediction == 0:
-                    result = "REAL FACE"
-                    st.success("Prediction: REAL FACE")
-                else:
-                    result = "SPOOF FACE"
-                    st.error("Prediction: SPOOF FACE")
+                    if prediction == 0:
+                        result = "REAL FACE"
+                        st.success("Prediction: REAL FACE")
+                    else:
+                        result = "SPOOF FACE"
+                        st.error("Prediction: SPOOF FACE")
 
-                st.session_state.prediction_history.append({
-                    "Result": result,
-                    "Filename": uploaded_file.name
-                })
+                    st.session_state.prediction_history.append({
+                        "Result": result,
+                        "Filename": uploaded_file.name
+                    })
 
-                st.caption(
-                    "Experimental classification only. "
-                    "This does not prove liveness or identity."
-                )
+                    st.caption(
+                        "Experimental classification only. "
+                        "This does not prove liveness or identity."
+                    )
 
-                # ---------------- ANALYSIS DASHBOARD ----------------
+                except Exception as e:
+                    st.error(f"Prediction failed: {e}")
+
+
+# ---------------- ANALYSIS DASHBOARD ----------------
 
 elif page == "📊 Analysis Dashboard":
 
@@ -364,7 +465,6 @@ elif page == "📊 Analysis Dashboard":
         if item["Result"] == "SPOOF FACE"
     )
 
-    # Summary cards
     col1, col2, col3 = st.columns(3)
 
     col1.metric("Total Predictions", total)
@@ -376,8 +476,6 @@ elif page == "📊 Analysis Dashboard":
     st.subheader("Prediction Analysis")
 
     if total > 0:
-
-        import pandas as pd
 
         chart_data = pd.DataFrame({
             "Category": ["Real Face", "Spoof Face"],
@@ -395,6 +493,15 @@ elif page == "📊 Analysis Dashboard":
             use_container_width=True
         )
 
+        csv_data = pd.DataFrame(history).to_csv(index=False)
+
+        st.download_button(
+            "📥 Download Prediction History",
+            data=csv_data,
+            file_name="faceguard_predictions.csv",
+            mime="text/csv"
+        )
+
     else:
 
         st.info(
@@ -403,8 +510,10 @@ elif page == "📊 Analysis Dashboard":
         )
 
     if st.button("Clear Dashboard Data"):
+
         st.session_state.prediction_history = []
         st.rerun()
+
 
 # ---------------- LIVE CAMERA PAGE ----------------
 
@@ -437,11 +546,19 @@ elif page == "📷 Live Camera":
         with ctx.video_processor.lock:
             latest_result = ctx.video_processor.result
 
-        st.write("**Latest frame prediction:**", latest_result)
+        st.write(
+            "**Latest frame prediction:**",
+            latest_result
+        )
+
+
+# ---------------- LBP VISUALIZATION ----------------
+
+# ---------------- LBP VISUALIZATION ----------------
 
 elif page == "🔬 LBP Visualization":
 
-    st.subheader("🔬 LBP Texture Visualization")
+    st.subheader("🔬 LBP Texture Analysis")
 
     uploaded_file = st.file_uploader(
         "Upload an image for LBP analysis",
@@ -461,20 +578,22 @@ elif page == "🔬 LBP Visualization":
             cv2.IMREAD_COLOR
         )
 
-        if image is not None:
+        if image is None:
+            st.error("Unable to read image.")
+
+        else:
 
             gray = cv2.cvtColor(
-                image, cv2.COLOR_BGR2GRAY
+                image,
+                cv2.COLOR_BGR2GRAY
             )
 
-            gray = cv2.resize(gray, (128, 128))
-
-            lbp = local_binary_pattern(
+            gray = cv2.resize(
                 gray,
-                POINTS,
-                RADIUS,
-                method="uniform"
+                (128, 128)
             )
+
+            lbp = calculate_lbp(gray)
 
             histogram, _ = np.histogram(
                 lbp.ravel(),
@@ -482,53 +601,148 @@ elif page == "🔬 LBP Visualization":
                 range=(0, BINS)
             )
 
+            normalized_histogram = (
+                histogram.astype("float32") /
+                (histogram.sum() + 1e-7)
+            )
+
+            st.divider()
+
+            # IMAGE DISPLAY
+
+            st.markdown("### 🖼️ Image Processing")
+
             col1, col2 = st.columns(2)
 
             with col1:
                 st.write("Original Image")
                 st.image(
-                    cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                    cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
+                    use_container_width=True
                 )
 
             with col2:
                 st.write("Grayscale Image")
-                st.image(gray, clamp=True)
+                st.image(
+                    gray,
+                    clamp=True,
+                    use_container_width=True
+                )
 
-            st.write("LBP Texture Image")
-            st.image(lbp, clamp=True)
+            st.divider()
 
-            st.write("LBP Histogram")
-            st.bar_chart(histogram)
+            # LBP IMAGE
 
-            st.success("LBP analysis completed!")
+            st.markdown("### 🔬 LBP Texture Image")
 
-        else:
-            st.error("Unable to read image.")
+            # Normalize LBP image for display
+            lbp_display = cv2.normalize(
+                lbp,
+                None,
+                0,
+                255,
+                cv2.NORM_MINMAX
+            ).astype(np.uint8)
 
-        # ---------------- ADMIN DASHBOARD ----------------
+            st.image(
+                lbp_display,
+                caption="Enhanced LBP Texture Image",
+                clamp=True,
+                use_container_width=True
+            )
 
+            st.caption(
+                "Each pixel represents a local texture pattern."
+            )
+
+            st.divider()
+
+            # HISTOGRAM
+
+            st.markdown("### 📊 LBP Histogram")
+
+            histogram_df = pd.DataFrame({
+                "LBP Pattern": [
+                    f"Pattern {i}" for i in range(BINS)
+                ],
+                "Pixel Count": histogram
+            })
+
+            st.bar_chart(
+                histogram_df.set_index("LBP Pattern")
+            )
+
+            st.dataframe(
+                histogram_df,
+                use_container_width=True
+            )
+
+            st.divider()
+
+            # FEATURE VALUES
+
+            st.markdown("### 📈 Extracted LBP Features")
+
+            feature_df = pd.DataFrame({
+                "Feature": [
+                    f"LBP Feature {i}" for i in range(BINS)
+                ],
+                "Normalized Value": normalized_histogram
+            })
+
+            st.dataframe(
+                feature_df,
+                use_container_width=True
+            )
+
+            # SUMMARY
+
+            st.markdown("### 📋 Texture Analysis Summary")
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric(
+                "Image Width",
+                image.shape[1]
+            )
+
+            col2.metric(
+                "Image Height",
+                image.shape[0]
+            )
+
+            col3.metric(
+                "LBP Features",
+                BINS
+            )
+
+            st.success(
+                "LBP texture analysis completed successfully!"
+            )
+
+# ---------------- ADMIN DASHBOARD ----------------
 
 elif page == "🛠️ Admin Dashboard":
 
-    import os
-
     st.subheader("🛠️ Admin Dashboard")
+
     st.write("Project monitoring and dataset information.")
 
-    # Model information
     st.markdown("### 🤖 Model Information")
 
     col1, col2 = st.columns(2)
 
     with col1:
-        st.metric("Model Status", "Loaded" if model is not None else "Not Loaded")
+        st.metric(
+            "Model Status",
+            "Loaded" if model is not None else "Not Loaded"
+        )
 
     with col2:
         st.metric("Algorithm", "LBP + SVM")
 
     st.divider()
 
-    # Dataset information
     st.markdown("### 📁 Dataset Statistics")
 
     dataset_paths = {
@@ -541,6 +755,7 @@ elif page == "🛠️ Admin Dashboard":
     }
 
     def count_images(folder):
+
         if not os.path.isdir(folder):
             return 0
 
@@ -593,7 +808,6 @@ elif page == "🛠️ Admin Dashboard":
 
     st.divider()
 
-    # Project information
     st.markdown("### 📌 Project Information")
 
     st.write("**Project:** Face Spoofing Detection")
@@ -606,6 +820,7 @@ elif page == "🛠️ Admin Dashboard":
         "This is an experimental academic prototype, "
         "not a production security system."
     )
+
 
 # ---------------- ABOUT PAGE ----------------
 
@@ -635,8 +850,8 @@ elif page == "ℹ️ About Project":
     - It is an academic prototype, not a security system.
     """)
 
-st.divider()
+    st.divider()
 
-st.caption(
-    "FaceGuard | Academic Project | Experimental Prototype"
-)
+    st.caption(
+        "FaceGuard | Academic Project | Experimental Prototype"
+    )
